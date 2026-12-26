@@ -1,0 +1,16 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+solc_version = "0.8.26"
+evm_version = "cancun"  # Universal Router 2.x uses TSTORE, so target chains must support Cancun
+optimizer = true
+optimizer_runs = 1_000_000
+fuzz = { runs = 1024 }
+remappings = [
+  "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+  "forge-std/=lib/forge-std/src/",
+]
+
+[rpc_endpoints]
+fork = "${FORK_RPC_URL}"

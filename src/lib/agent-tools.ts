@@ -1,17 +1,17 @@
 import { tool } from "ai";
-import { formatUnits, parseUnits, type Address } from "viem";
+import { encodeFunctionData, erc20Abi, formatUnits, getAddress, isAddress, parseUnits, type Address } from "viem";
 import { z } from "zod";
 import { chainName, DEFAULT_CHAIN_ID, isSupportedChain, NATIVE, resolveChainId, SUPPORTED_CHAINS } from "./chains";
 import { lifiQuote } from "./lifi";
 import { planPerp } from "./perps-server";
-import { findTokens, getBalances, getTokenPriceUSD, type Token } from "./tokens";
+import { findTokens, getBalances, getTokenPriceUSD, publicClient, type Token } from "./tokens";
 import { uniswapQuote, uniswapSupports, type TxRequest } from "./uniswap";
 
 export type TokenView = Pick<Token, "symbol" | "name" | "address" | "decimals" | "chainId">;
 
 /** What the UI renders as an executable card. Amounts are already formatted for display. */
 export type ExecutionPlan = {
-  kind: "swap" | "bridge";
+  kind: "swap" | "bridge" | "send";
   provider: string;
   chainId: number; // chain the user signs on
   toChainId: number;
@@ -25,8 +25,10 @@ export type ExecutionPlan = {
   /** Uniswap-only: Permit2 typed data to sign, then POST /api/swap to build the final tx. */
   permitData?: Record<string, unknown> | null;
   uniswapQuote?: Record<string, unknown>;
-  /** Ready-to-send tx (LI.FI routes, or Uniswap after /api/swap). */
+  /** Ready-to-send tx (LI.FI routes, direct transfers, or Uniswap after /api/swap). */
   tx?: TxRequest;
+  /** Where the funds go, when it isn't the connected wallet. */
+  recipient?: `0x${string}`;
   warnings: string[];
   requestedUSD?: number;
 };
@@ -67,6 +69,38 @@ async function balanceWarning(owner: Address, t: Token, amount: bigint): Promise
   return null;
 }
 
+/** Converts a USD amount to raw units of a token at its current spot price. */
+async function usdToRaw(t: Token, amountUSD: string): Promise<{ raw: bigint } | { error: string }> {
+  const usd = Number(amountUSD);
+  if (!Number.isFinite(usd) || usd <= 0) return { error: "Enter a positive USD amount." };
+  const price = await getTokenPriceUSD(t);
+  if (!price) return { error: `I can't get a current USD price for ${t.symbol}. Ask for an amount in ${t.symbol} instead.` };
+  const raw = parseUnits((usd / price).toFixed(Math.min(t.decimals, 18)), t.decimals);
+  if (raw <= BigInt(0)) return { error: `$${amountUSD} is too small an amount of ${t.symbol}.` };
+  return { raw };
+}
+
+const USD_WARNING = "USD value is estimated from a spot price and may change before execution.";
+
+/** Validates a recipient address and returns it checksummed, plus a warning when it's a contract. */
+async function checkRecipient(input: string, chainId: number): Promise<{ address: `0x${string}`; warning?: string } | { error: string }> {
+  const trimmed = input.trim();
+  if (!isAddress(trimmed, { strict: false })) {
+    return { error: `"${input}" isn't a valid address. Ask the user for a full 0x… address (ENS names aren't supported yet).` };
+  }
+  const address = getAddress(trimmed);
+  if (address === NATIVE) return { error: "That's the zero address: funds sent there are burned. Ask for the real recipient." };
+  try {
+    const code = await publicClient(chainId).getCode({ address });
+    if (code && code !== "0x") {
+      return { address, warning: `${address} is a contract on ${chainName(chainId)}. Make sure it can receive this token, or the funds may be stuck.` };
+    }
+  } catch {
+    /* can't tell — the wallet still shows the recipient before signing */
+  }
+  return { address };
+}
+
 /** Strip bulky calldata before the plan goes back into the model's context. */
 const forModel = (output: unknown) => {
   if (!output || typeof output !== "object" || !("plan" in output)) return { type: "json" as const, value: output as never };
@@ -88,6 +122,7 @@ const forModel = (output: unknown) => {
       needsPermitSignature: Boolean(p.permitData),
       warnings: p.warnings,
       requestedUSD: p.requestedUSD,
+      recipient: p.recipient,
     } as never,
   };
 };
@@ -168,20 +203,15 @@ export function buildTools(wallet: Address | undefined, walletChainId?: number) 
         const exactIn = amountUSD !== undefined || side === "sell";
         let raw: string;
         if (amountUSD !== undefined) {
-          const usd = Number(amountUSD);
-          if (!Number.isFinite(usd) || usd <= 0) return { error: "Enter a positive USD amount." };
-          const price = await getTokenPriceUSD(tIn);
-          if (!price) return { error: `I can't get a current USD price for ${tIn.symbol}. Ask for an amount in ${tIn.symbol} instead.` };
-          const tokenAmount = (usd / price).toFixed(Math.min(tIn.decimals, 18));
-          const rawAmount = parseUnits(tokenAmount, tIn.decimals);
-          if (rawAmount <= BigInt(0)) return { error: `That USD amount is too small to swap into ${tIn.symbol}.` };
-          raw = rawAmount.toString();
+          const r = await usdToRaw(tIn, amountUSD);
+          if ("error" in r) return r;
+          raw = r.raw.toString();
         } else {
           raw = parseUnits(amount!, exactIn ? tIn.decimals : tOut.decimals).toString();
         }
         const inputAmount = amountUSD !== undefined ? formatUnits(BigInt(raw), tIn.decimals) : amount!;
         const warnings: string[] = [];
-        if (amountUSD !== undefined) warnings.push("USD value is estimated from a spot price and may change before execution.");
+        if (amountUSD !== undefined) warnings.push(USD_WARNING);
 
         if (uniswapSupports(chainId)) {
           const q = await uniswapQuote({
@@ -262,11 +292,14 @@ export function buildTools(wallet: Address | undefined, walletChainId?: number) 
         toChain: z.string().describe("Destination chain name or id"),
         fromToken: z.string().describe("Token on the source chain (symbol or address)"),
         toToken: z.string().optional().describe("Token to receive on the destination chain; defaults to same symbol"),
-        amount: z.string().describe("Human-readable amount of fromToken"),
-        recipient: z.string().optional().describe("Destination address if different from the connected wallet"),
+        amount: z.string().optional().describe("Human-readable amount of fromToken; provide this or amountUSD"),
+        amountUSD: z.string().optional().describe("Approximate USD value of fromToken to move (e.g. '5' for five dollars of ETH); provide this or amount"),
+        recipient: z.string().optional().describe("Destination 0x address if different from the connected wallet"),
         slippageBps: z.number().int().min(1).max(500).optional(),
+      }).refine((input) => Boolean(input.amount) !== Boolean(input.amountUSD), {
+        message: "Provide exactly one of amount or amountUSD.",
       }),
-      execute: async ({ fromChain, toChain, fromToken, toToken, amount, recipient, slippageBps }) => {
+      execute: async ({ fromChain, toChain, fromToken, toToken, amount, amountUSD, recipient, slippageBps }) => {
         if (!wallet) return needWallet;
         const src = resolveChainId(fromChain);
         const dst = resolveChainId(toChain);
@@ -276,9 +309,25 @@ export function buildTools(wallet: Address | undefined, walletChainId?: number) 
         if (!a.ok) return a;
         const b = await resolveOne(toToken ?? a.token.symbol, dst);
         if (!b.ok) return b;
-        const raw = parseUnits(amount, a.token.decimals);
+        let raw: bigint;
+        if (amountUSD !== undefined) {
+          const r = await usdToRaw(a.token, amountUSD);
+          if ("error" in r) return r;
+          raw = r.raw;
+        } else {
+          raw = parseUnits(amount!, a.token.decimals);
+        }
         const warnings: string[] = [];
-        if (recipient) warnings.push(`Funds will be sent to ${recipient}, not your connected wallet.`);
+        if (amountUSD !== undefined) warnings.push(USD_WARNING);
+        let to: `0x${string}` | undefined;
+        if (recipient) {
+          const r = await checkRecipient(recipient, dst);
+          if ("error" in r) return r;
+          to = r.address;
+          if (to.toLowerCase() !== wallet.toLowerCase()) warnings.push(`Funds will arrive at ${to} on ${chainName(dst)}, not your connected wallet.`);
+          else to = undefined;
+          if (r.warning) warnings.push(r.warning);
+        }
         const q = await lifiQuote({
           fromChain: src,
           toChain: dst,
@@ -286,7 +335,7 @@ export function buildTools(wallet: Address | undefined, walletChainId?: number) 
           toToken: b.token.address,
           fromAmount: raw.toString(),
           fromAddress: wallet,
-          toAddress: recipient,
+          toAddress: to,
           slippageBps,
         });
         const w = await balanceWarning(wallet, a.token, raw);
@@ -296,7 +345,7 @@ export function buildTools(wallet: Address | undefined, walletChainId?: number) 
           provider: `LI.FI · ${q.tool}`,
           chainId: src,
           toChainId: dst,
-          from: { ...view(a.token), amount },
+          from: { ...view(a.token), amount: formatUnits(raw, a.token.decimals) },
           to: {
             ...view(b.token),
             amount: formatUnits(BigInt(q.amountOut), b.token.decimals),
@@ -308,6 +357,71 @@ export function buildTools(wallet: Address | undefined, walletChainId?: number) 
           approval: q.approval,
           tx: q.tx,
           warnings,
+          requestedUSD: amountUSD !== undefined ? Number(amountUSD) : undefined,
+          recipient: to,
+        };
+        return { plan };
+      },
+      toModelOutput: ({ output }) => forModel(output),
+    }),
+
+    send_tokens: tool({
+      description:
+        "Prepare a plain transfer of a token (or the chain's native coin) from the connected wallet to another address on the same chain, e.g. 'send 5 USDC to 0x… on Base' or 'send $2 of ETH to 0x…'. For sending to an address on a different chain, use quote_bridge with recipient instead. Renders a confirmation card the user signs; never claims the transfer is done.",
+      inputSchema: z.object({
+        token: z.string().describe("Symbol or address of the token to send, e.g. ETH, USDC"),
+        recipient: z.string().describe("Recipient 0x address, exactly as the user gave it"),
+        amount: z.string().optional().describe("Human-readable amount of the token; provide this or amountUSD"),
+        amountUSD: z.string().optional().describe("Approximate USD value to send; provide this or amount"),
+        chain: z.string().optional().describe("Chain name or id; defaults to the wallet's current chain"),
+      }).refine((input) => Boolean(input.amount) !== Boolean(input.amountUSD), {
+        message: "Provide exactly one of amount or amountUSD.",
+      }),
+      execute: async ({ token, recipient, amount, amountUSD, chain }) => {
+        if (!wallet) return needWallet;
+        const chainId = pickChain(chain);
+        if (!chainId) return unsupported(chain);
+        const r = await checkRecipient(recipient, chainId);
+        if ("error" in r) return r;
+        if (r.address.toLowerCase() === wallet.toLowerCase()) return { error: "That's the connected wallet itself. Ask for a different recipient." };
+        const t = await resolveOne(token, chainId);
+        if (!t.ok) return t;
+        let raw: bigint;
+        if (amountUSD !== undefined) {
+          const u = await usdToRaw(t.token, amountUSD);
+          if ("error" in u) return u;
+          raw = u.raw;
+        } else {
+          raw = parseUnits(amount!, t.token.decimals);
+          if (raw <= BigInt(0)) return { error: "Enter a positive amount." };
+        }
+        const warnings = [`Sends to ${r.address} on ${chainName(chainId)}. Check the address: transfers can't be reversed.`];
+        if (r.warning) warnings.push(r.warning);
+        if (amountUSD !== undefined) warnings.push(USD_WARNING);
+        const w = await balanceWarning(wallet, t.token, raw);
+        if (w) warnings.push(w);
+        const isNative = t.token.address === NATIVE;
+        const tx: TxRequest = isNative
+          ? { to: r.address, data: "0x", value: raw.toString(), chainId }
+          : {
+              to: t.token.address,
+              data: encodeFunctionData({ abi: erc20Abi, functionName: "transfer", args: [r.address, raw] }),
+              value: "0",
+              chainId,
+            };
+        const display = formatUnits(raw, t.token.decimals);
+        const plan: ExecutionPlan = {
+          kind: "send",
+          provider: "Direct transfer",
+          chainId,
+          toChainId: chainId,
+          from: { ...view(t.token), amount: display },
+          to: { ...view(t.token), amount: display },
+          approval: null,
+          tx,
+          warnings,
+          requestedUSD: amountUSD !== undefined ? Number(amountUSD) : undefined,
+          recipient: r.address,
         };
         return { plan };
       },

@@ -77,6 +77,7 @@ const EXTRA_ALIASES: Record<string, number> = {
   arb: 42161,
   "arbitrum one": 42161,
   op: 10,
+  optimism: 10,
   "op mainnet": 10,
   matic: 137,
   pol: 137,
@@ -94,10 +95,13 @@ const EXTRA_ALIASES: Record<string, number> = {
   bera: 80094,
   world: 480,
   "world chain": 480,
+  worldchain: 480,
   robinhood: 4663,
 };
 
 export const CHAIN_ALIASES: Record<string, number> = {
+  // First word of each name too: "Arbitrum One" → "arbitrum", "OP Mainnet" → "op", "Linea Mainnet" → "linea".
+  ...Object.fromEntries(SUPPORTED_CHAINS.map((c) => [c.name.toLowerCase().split(" ")[0], c.id])),
   ...Object.fromEntries(SUPPORTED_CHAINS.map((c) => [c.name.toLowerCase(), c.id])),
   ...EXTRA_ALIASES,
 };

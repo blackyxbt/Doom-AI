@@ -28,8 +28,10 @@ export function PlanCard({ plan, onRequote }: { plan: ExecutionPlan; onRequote: 
   const [bridgeStatus, setBridgeStatus] = useState<string>();
 
   const busy = !["idle", "done", "error"].includes(step);
+  const verb = plan.kind === "bridge" ? "Bridge" : plan.kind === "send" ? "Send" : "Swap";
   // The swap / bridge tx itself (not the approval or the destination-chain receipt) is what gets published.
-  const mainTx = hashes.find((h) => h.label === "Swap" || h.label === "Bridge");
+  // Plain transfers aren't trades, so they're never offered for sharing.
+  const mainTx = plan.kind === "send" ? undefined : hashes.find((h) => h.label === "Swap" || h.label === "Bridge");
 
   async function send(tx: TxRequest, label: string) {
     const hash = await sendTransaction(config, {
@@ -104,7 +106,7 @@ export function PlanCard({ plan, onRequote }: { plan: ExecutionPlan; onRequote: 
       if (!tx) throw new Error("No transaction to send");
 
       setStep("sending");
-      const hash = await send(tx, plan.kind === "bridge" ? "Bridge" : "Swap");
+      const hash = await send(tx, verb);
       if (plan.kind === "bridge") await pollBridge(hash);
       setStep("done");
     } catch (e) {
@@ -115,7 +117,7 @@ export function PlanCard({ plan, onRequote }: { plan: ExecutionPlan; onRequote: 
   }
 
   const label: Record<Step, string> = {
-    idle: plan.approval ? `Approve & ${plan.kind}` : plan.kind === "bridge" ? "Bridge" : "Swap",
+    idle: plan.approval ? `Approve & ${plan.kind}` : verb,
     approving: "Approve in wallet…",
     signing: "Sign permit in wallet…",
     building: "Building transaction…",
@@ -143,15 +145,21 @@ export function PlanCard({ plan, onRequote }: { plan: ExecutionPlan; onRequote: 
         </div>
         <div className="arrow">→</div>
         <div className="leg">
-          <div className="muted small">You get · {chainName(plan.toChainId)}</div>
+          <div className="muted small">{plan.kind === "send" ? "They get" : "You get"} · {chainName(plan.toChainId)}</div>
           <div className="amount accent">
-            ≈ {fmt(plan.to.amount)} <b>{plan.to.symbol}</b>
+            {plan.kind === "send" ? "" : "≈ "}{fmt(plan.to.amount)} <b>{plan.to.symbol}</b>
           </div>
           <div className="muted small mono">{plan.to.name}</div>
         </div>
       </div>
 
       <dl className="facts">
+        {plan.recipient && (
+          <>
+            <dt>Recipient</dt>
+            <dd className="mono recipient">{plan.recipient}</dd>
+          </>
+        )}
         {plan.requestedUSD !== undefined && (
           <>
             <dt>Target spend</dt>

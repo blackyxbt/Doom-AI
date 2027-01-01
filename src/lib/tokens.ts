@@ -25,7 +25,7 @@ const BLOCKSCOUT: Record<number, string> = {
   4663: "https://robinhoodchain.blockscout.com/api/v2",
 };
 
-type Reader = Pick<PublicClient, "readContract" | "getBalance">;
+type Reader = Pick<PublicClient, "readContract" | "getBalance" | "getCode">;
 const clients = new Map<number, Reader>();
 export function publicClient(chainId: number): Reader {
   const cached = clients.get(chainId);

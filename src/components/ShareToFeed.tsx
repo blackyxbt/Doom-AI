@@ -20,7 +20,7 @@ export function ShareToFeed({ plan, chainId, hash }: { plan: ExecutionPlan; chai
     setError(undefined);
     try {
       const trade: FeedTrade = {
-        kind: plan.kind,
+        kind: plan.kind === "bridge" ? "bridge" : "swap", // never rendered for plain sends
         fromAmount: plan.from.amount,
         fromSymbol: plan.from.symbol,
         fromChainId: plan.chainId,
